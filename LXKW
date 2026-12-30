@@ -1,0 +1,1062 @@
+-- Standalone-safe integration from Ragebot_Knife_Source_Extract_2.lua
+-- Includes state bootstrap, targeting/FOV loop, Gun/Melee/Knife hooks, RageBot HUD/runtime, and 350x300 mobile Linoria-style UI.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+
+local LocalPlayer = Players.LocalPlayer
+local LocalChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+LocalPlayer.CharacterAdded:Connect(function(char)
+	LocalChar = char
+end)
+
+local LPH_JIT_MAX = LPH_JIT_MAX or function(fn) return fn end
+local LPH_NO_VIRTUALIZE = LPH_NO_VIRTUALIZE or function(fn) return fn end
+local setthreadidentity = setthreadidentity or function() end
+
+local services = {
+	Players = Players,
+	RunService = RunService,
+	UserInputService = UserInputService,
+	Lighting = Lighting,
+}
+
+local function noop() end
+local ServerCFDesync = rawget(getgenv(), "ServerCFDesync") or noop
+local ServerCFSync = rawget(getgenv(), "ServerCFSync") or noop
+local GetCachedValidPosition = rawget(getgenv(), "GetCachedValidPosition") or function()
+	return Vector3.new(0, 5, 5)
+end
+
+local EspInterface = rawget(getgenv(), "EspInterface") or {
+	SetTarget = noop,
+	GlobalChamRenderer = { Viewport = Workspace },
+}
+
+local function safeRequire(inst)
+	if not inst then return nil end
+	local ok, mod = pcall(require, inst)
+	return ok and mod or nil
+end
+
+local function makeControllerFallback(defaults)
+	return setmetatable(defaults or {}, {
+		__index = function(_, key)
+			if key == "Get" then
+				return function() return {} end
+			end
+			return noop
+		end,
+	})
+end
+
+local modules = rawget(getgenv(), "modules") or {}
+do
+	local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+	local mods = ps and ps:FindFirstChild("Modules")
+	local ctrls = ps and ps:FindFirstChild("Controllers")
+	local repMods = ReplicatedStorage:FindFirstChild("Modules")
+
+	modules.Utility = modules.Utility or (repMods and safeRequire(repMods:FindFirstChild("Utility"))) or makeControllerFallback({
+		EncodeCFrame = function(_, cf) return cf end,
+	})
+	modules.CameraController = modules.CameraController or (ctrls and safeRequire(ctrls:FindFirstChild("CameraController"))) or makeControllerFallback({
+		_base_fov = 70,
+	})
+	modules.PlayerDataController = modules.PlayerDataController or (ctrls and safeRequire(ctrls:FindFirstChild("PlayerDataController"))) or makeControllerFallback()
+	modules.ControlsController = modules.ControlsController or (ctrls and safeRequire(ctrls:FindFirstChild("ControlsController"))) or makeControllerFallback({
+		CurrentControls = "Touch",
+	})
+	modules.FighterController = modules.FighterController or (ctrls and safeRequire(ctrls:FindFirstChild("FighterController"))) or makeControllerFallback({
+		GetFighter = function() return nil end,
+	})
+	modules.MechanicsController = modules.MechanicsController or (ctrls and safeRequire(ctrls:FindFirstChild("MechanicsController"))) or makeControllerFallback({
+		IsAiming = function() return false end,
+	})
+	modules.ClientEntity = modules.ClientEntity or (mods and safeRequire(mods:FindFirstChild("ClientEntity"))) or makeControllerFallback({
+		ReplicateFromServer = noop,
+		_HurtEffect = noop,
+	})
+	modules.Gun = modules.Gun or (mods and mods:FindFirstChild("Items") and safeRequire(mods.Items:FindFirstChild("Gun")))
+	modules.Melee = modules.Melee or (mods and mods:FindFirstChild("Items") and safeRequire(mods.Items:FindFirstChild("Melee")))
+	modules.Knife = modules.Knife or (mods and mods:FindFirstChild("Items") and safeRequire(mods.Items:FindFirstChild("Knife")))
+end
+
+local kConstants = {
+	kTargetList = { "Visible", "FOV" },
+	kGunIgnoreList = { "None", "Katana", "Riot Shield" },
+	kBodyParts = { "Head", "UpperTorso", "HumanoidRootPart", "LowerTorso" },
+	kLerpPos = { "None", "Center", "Barrel", "Target" },
+}
+
+-- ===== STATE TABLE =====
+local states = {
+	target = nil,
+	target_part = nil,
+	server_cf = nil,
+	is_reloading = false,
+	screen_gui = Instance.new("ScreenGui"),
+	targeting_state = {
+		target_group = "Visible",
+		ignore = { "None" },
+		radius = 100,
+		max_distance = 150,
+		weight_ratio = 0.7,
+		reaction_time = 0,
+		forget_time = 1,
+		target = "Closest Part",
+		include_parts = { "Head", "UpperTorso" },
+		wallcheck = true,
+		show_fov = false,
+		fov_outline = false,
+		fov_fill = false,
+		fov_lerp = 1,
+		fov_rotation = 0,
+		fov_rotation_speed = 1,
+		fov_start_color = Color3.fromRGB(255, 255, 255),
+		fov_mid_color = Color3.fromRGB(255, 255, 255),
+		fov_end_color = Color3.fromRGB(255, 255, 255),
+		fov_outline_start_color = Color3.fromRGB(0, 0, 0),
+		fov_outline_mid_color = Color3.fromRGB(0, 0, 0),
+		fov_outline_end_color = Color3.fromRGB(0, 0, 0),
+		fov_transparency = 0,
+		fov_outline_transparency = 0,
+		fov_position = { ["None"] = true },
+		blocking = {},
+	},
+	legit_state = {
+		silent_aim = {
+			enabled = false,
+			hit_chance = 100,
+			manipulation = false,
+			visualize = false,
+		},
+		triggerbot = {
+			enabled = false,
+			shoot_delay = 0,
+			check_scoped = { "Sniper", "Crossbow" },
+			triggerbot_shot_started = Instance.new("BindableEvent"),
+			triggerbot_shot_finished = Instance.new("BindableEvent"),
+			triggerbot_active = false,
+		},
+	},
+	rage_state = {
+		weapons = { no_recoil = false, no_spread = false, full_auto = false, firerate = 100 },
+		pluggwalk = { enabled = false },
+		misc = { anti_tripmine = false, tp_throwables = false },
+		rage_bot = {
+			enabled = false,
+			void_spam = false,
+			hide = 0.25,
+			attack = 0.1,
+			shoot_attempts = 1,
+			attack_mode = "Gun",
+			preferred = "Primary",
+			hit_notifications = true,
+			rage_hud = true,
+			sync_void_state = Instance.new("BindableEvent"),
+		},
+		anti_aim = {
+			enabled = false, pitch = "None", pitch_angle = 0,
+			yaw = "None", yaw_angle = 0, jitter_angle = 20, speed = 10, underground = false,
+		},
+		movement = {
+			fly = false, velocity = false, slide_boost = false,
+			double_jump_height = false, infinite_double_jump = false,
+			fly_speed = 50, velocity_speed = 50, slide_boost_value = 1, double_jump_height_value = 1,
+		},
+	},
+	visuals_state = {
+		colors = { trail_color = Color3.fromRGB(181, 126, 220) },
+	},
+}
+
+do
+	local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
+	states.screen_gui.Name = "ElmaRageOverlay"
+	states.screen_gui.ResetOnSpawn = false
+	states.screen_gui.IgnoreGuiInset = true
+	states.screen_gui.DisplayOrder = 999990
+	states.screen_gui.Parent = guiParent
+end
+
+local ui_objects = {
+	Window = {
+		Notify = function(_, opts)
+			pcall(function()
+				StarterGui:SetCore("SendNotification", {
+					Title = opts.Title or "Elma Hub",
+					Text = opts.Content or "",
+					Duration = opts.Duration or 4,
+				})
+			end)
+		end,
+	},
+	RageBotEnabled = { Set = noop },
+	RageBotKeybind = { SetPressed = noop },
+}
+
+-- ===== TARGETING + FOV LOOP =====
+local GetMuzzlePos, WorldToScreen, SetTarget
+do
+	GetMuzzlePos = LPH_JIT_MAX(function()
+		local vms = Workspace:FindFirstChild("ViewModels")
+		local first_person = vms and vms:FindFirstChild("FirstPerson")
+		if not first_person then return nil end
+
+		for _, model in ipairs(first_person:GetChildren()) do
+			if model:IsA("Model") and model.Name:find("^" .. LocalPlayer.Name) then
+				local muzzle = model:FindFirstChild("_muzzle", true)
+				if muzzle and muzzle:IsA("Attachment") then
+					return muzzle.WorldPosition
+				end
+			end
+		end
+		return nil
+	end)
+
+	WorldToScreen = LPH_NO_VIRTUALIZE(function(pos)
+		local cam = Workspace.CurrentCamera
+		if not cam then return Vector2.zero, false, 0 end
+		local sp, on_screen = cam:WorldToViewportPoint(pos)
+		return Vector2.new(sp.X, sp.Y), on_screen, sp.Z
+	end)
+
+	SetTarget = LPH_NO_VIRTUALIZE(function(player, part)
+		states.target = player
+		states.target_part = part
+		pcall(EspInterface.SetTarget, EspInterface, player)
+	end)
+
+	task.spawn(function()
+		task.wait(3)
+		local items = LocalPlayer:FindFirstChild("PlayerScripts")
+			and LocalPlayer.PlayerScripts:FindFirstChild("Modules")
+			and LocalPlayer.PlayerScripts.Modules:FindFirstChild("Items")
+		if not items then return end
+
+		local katana = safeRequire(items:FindFirstChild("Katana", true))
+		if katana and type(katana) == "table" and type(katana.StartAiming) == "function" and not katana._elma_hooked then
+			katana._elma_hooked = true
+			local old = katana.StartAiming
+			katana.StartAiming = function(self, force)
+				if table.find(states.targeting_state.ignore, "Katana") then
+					local plr = self.ClientFighter and self.ClientFighter.Player
+					if plr then
+						states.targeting_state.blocking[plr.Name] = true
+						task.delay((self.Info and self.Info.DeflectDuration) or 0.6, function()
+							states.targeting_state.blocking[plr.Name] = nil
+						end)
+					end
+				end
+				return old(self, force)
+			end
+		end
+
+		local riot = safeRequire(items:FindFirstChild("Riot Shield", true))
+		if riot and type(riot) == "table" and type(riot._UpdateUnequippedViewModel) == "function" and not riot._elma_hooked then
+			riot._elma_hooked = true
+			local old = riot._UpdateUnequippedViewModel
+			riot._UpdateUnequippedViewModel = function(self, ...)
+				if table.find(states.targeting_state.ignore, "Riot Shield") then
+					local fighter = self.ClientFighter
+					local plr = fighter and fighter.Player
+					local on_back = not (self.IsEquipped or (fighter and fighter:IsActuallyFirstPerson()))
+						and not (fighter and fighter:Get("IsHiddenByEmotes"))
+					if self._shieldOnBack ~= on_back then
+						self._shieldOnBack = on_back
+						if plr then
+							states.targeting_state.blocking[plr.Name] = on_back and true or nil
+						end
+					end
+				end
+				return old(self, ...)
+			end
+		end
+	end)
+
+	local fov_frame = Instance.new("Frame")
+	fov_frame.Size = UDim2.fromScale(1, 1)
+	fov_frame.BackgroundTransparency = 1
+	fov_frame.Parent = states.screen_gui
+
+	local fov_circle = Instance.new("Frame")
+	fov_circle.AnchorPoint = Vector2.new(0.5, 0.5)
+	fov_circle.BackgroundTransparency = 1
+	fov_circle.Parent = fov_frame
+
+	local fov_stroke = Instance.new("UIStroke")
+	fov_stroke.Color = Color3.new(1, 1, 1)
+	fov_stroke.Thickness = 1
+	fov_stroke.Parent = fov_circle
+
+	local fov_grad = Instance.new("UIGradient")
+	fov_grad.Parent = fov_stroke
+
+	local fov_corner = Instance.new("UICorner")
+	fov_corner.CornerRadius = UDim.new(1, 0)
+	fov_corner.Parent = fov_circle
+
+	local raycast_params = RaycastParams.new()
+	raycast_params.FilterType = Enum.RaycastFilterType.Exclude
+	raycast_params.IgnoreWater = true
+	raycast_params.FilterDescendantsInstances = { LocalChar }
+	LocalPlayer.CharacterAdded:Connect(function(char)
+		raycast_params.FilterDescendantsInstances = { char }
+	end)
+
+	local wallcheck_cache = {}
+	local function WallCheck(character, part)
+		if not states.targeting_state.wallcheck then return true end
+		local cam = Workspace.CurrentCamera
+		if not cam then return true end
+
+		local cCache = wallcheck_cache[character]
+		if not cCache then
+			cCache = {}
+			wallcheck_cache[character] = cCache
+		end
+		local now = os.clock()
+		local cached = cCache[part]
+		if cached and (now - cached.t) < 0.15 then
+			return cached.v
+		end
+
+		local origin = cam.CFrame.Position
+		local hit = Workspace:Raycast(origin, part.Position - origin, raycast_params)
+		local ok = (not hit) or hit.Instance:IsDescendantOf(character)
+		cCache[part] = { t = now, v = ok }
+		return ok
+	end
+
+	local function FindBestTarget()
+		local cam = Workspace.CurrentCamera
+		if not cam then return nil, nil end
+		local origin = cam.CFrame.Position
+		local center = cam.ViewportSize / 2
+		local tState = states.targeting_state
+
+		local best_player, best_part
+		local best_score = math.huge
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr == LocalPlayer then continue end
+			local char = plr.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if not root or not hum or hum.Health <= 0 then continue end
+
+			local myTeam = LocalPlayer:GetAttribute("TeamID")
+			local theirTeam = plr:GetAttribute("TeamID")
+			if myTeam and theirTeam and myTeam == theirTeam then continue end
+			if tState.blocking[plr.Name] then continue end
+			if (root.Position - origin).Magnitude > (tState.max_distance + 6) then continue end
+
+			local parts = (tState.target == "Closest Part") and tState.include_parts or { tState.target }
+			local cPart, cScore = nil, math.huge
+
+			for _, name in ipairs(parts) do
+				local part = type(name) == "string" and char:FindFirstChild(name)
+				if not part or not part:IsA("BasePart") then continue end
+				local wDist = (part.Position - origin).Magnitude
+				if wDist > tState.max_distance then continue end
+
+				local sp, vis = cam:WorldToViewportPoint(part.Position)
+				if not vis and sp.Z <= 0 then continue end
+				local dx, dy = sp.X - center.X, sp.Y - center.Y
+				local sDistSq = dx * dx + dy * dy
+				if tState.target_group == "FOV" and sDistSq > (tState.radius * tState.radius) then continue end
+
+				local score = (sDistSq * tState.weight_ratio) + (wDist * (1 - tState.weight_ratio))
+				if score < cScore then
+					cScore, cPart = score, part
+				end
+			end
+
+			if cPart and cScore < best_score and WallCheck(char, cPart) then
+				best_score, best_player, best_part = cScore, plr, cPart
+			end
+		end
+
+		return best_player, best_part
+	end
+
+	local pending_p, pending_part, pending_t = nil, nil, 0
+	local cur_p, cur_part, lost_t = nil, nil, 0
+	local next_scan = 0
+	local cur_pos = UDim2.fromOffset(500, 300)
+
+	RunService.RenderStepped:Connect(LPH_NO_VIRTUALIZE(function()
+		local cam = Workspace.CurrentCamera
+		local tState = states.targeting_state
+		local active = states.legit_state.silent_aim.enabled
+			or states.rage_state.rage_bot.enabled
+			or states.legit_state.triggerbot.enabled
+			or tState.show_fov
+
+		if not active or not cam then
+			if cur_p then
+				cur_p, cur_part, lost_t = nil, nil, 0
+				SetTarget(nil, nil)
+			end
+			fov_frame.Visible = false
+			return
+		end
+
+		local now = os.clock()
+		local center = cam.ViewportSize / 2
+		local targetPos = UDim2.fromOffset(center.X, center.Y)
+
+		if tState.fov_position["Target"] and states.target_part then
+			local sp, vis = WorldToScreen(states.target_part.Position)
+			if vis then targetPos = UDim2.fromOffset(sp.X, sp.Y) end
+		elseif tState.fov_position["Barrel"] and not states.target_part then
+			local mp = GetMuzzlePos()
+			if mp then
+				local sp, vis = WorldToScreen(mp)
+				if vis then targetPos = UDim2.fromOffset(sp.X, sp.Y) end
+			end
+		end
+
+		cur_pos = (tState.fov_lerp and tState.fov_lerp > 0) and cur_pos:Lerp(targetPos, tState.fov_lerp) or targetPos
+		fov_frame.Visible = tState.show_fov
+		fov_circle.Position = cur_pos
+		fov_circle.Size = UDim2.fromOffset(tState.radius * 2, tState.radius * 2)
+		fov_circle.BackgroundTransparency = tState.fov_fill and math.clamp(0.35 + tState.fov_transparency * 0.65, 0, 1) or 1
+		fov_stroke.Transparency = tState.fov_transparency
+		local rot = (tState.fov_rotation + (tState.fov_rotation_speed > 0 and now * tState.fov_rotation_speed * 180 or 0)) % 360
+		fov_grad.Rotation = rot
+		fov_grad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, tState.fov_start_color),
+			ColorSequenceKeypoint.new(0.5, tState.fov_mid_color),
+			ColorSequenceKeypoint.new(1, tState.fov_end_color),
+		})
+
+		if now < next_scan then return end
+		next_scan = now + math.max(tState.reaction_time / 1000, 0.03)
+
+		local bp, bpart = FindBestTarget()
+		if bp ~= pending_p or bpart ~= pending_part then
+			pending_p, pending_part, pending_t = bp, bpart, now
+			return
+		end
+
+		if bp then
+			lost_t = 0
+			if (cur_p ~= bp or cur_part ~= bpart) and (now - pending_t >= tState.reaction_time / 1000) then
+				cur_p, cur_part = bp, bpart
+				SetTarget(bp, bpart)
+			end
+			return
+		end
+
+		if not cur_p then return end
+		if tState.forget_time <= 0 then
+			cur_p, cur_part = nil, nil
+			SetTarget(nil, nil)
+		elseif lost_t == 0 then
+			lost_t = now
+		elseif (now - lost_t) >= tState.forget_time then
+			cur_p, cur_part, lost_t = nil, nil, 0
+			SetTarget(nil, nil)
+		end
+	end))
+end
+
+-- ===== WEAPON HOOKS + RAGEBOT RUNTIME =====
+local flip_pluggwalk = Instance.new("BindableEvent")
+
+pcall(function()
+	local shot_offset_cf = modules.Utility:EncodeCFrame(CFrame.new(0.43, 0.25, 0.42))
+	local k0, k1, k2, k3 = utf8.char(0), utf8.char(1), utf8.char(2), utf8.char(3)
+
+	local function BuildShotPayload(origin, target, part)
+		local aim_cf = modules.Utility:EncodeCFrame(CFrame.new(origin, target))
+		return { [k0] = aim_cf, [k1] = aim_cf, [k2] = part, [k3] = shot_offset_cf }
+	end
+
+	local function hookMethod(mod, methodName, expectedAction)
+		if not (mod and type(mod[methodName]) == "function" and not mod._elma_hooked) then return end
+		mod._elma_hooked = true
+		local old = mod[methodName]
+		mod[methodName] = LPH_NO_VIRTUALIZE(function(self, ...)
+			local rState = states.rage_state.rage_bot
+			local part = states.target_part
+			if not self.ClientFighter or not self.ClientFighter.IsLocalPlayer or not part then
+				return old(self, ...)
+			end
+			local results = { old(self, ...) }
+			if results[1] ~= true or results[2] ~= expectedAction or not rState.enabled then
+				return unpack(results)
+			end
+			if states.rage_state.pluggwalk.enabled and not rState.void_spam then
+				flip_pluggwalk:Fire()
+			end
+			local origin = (states.server_cf and states.server_cf.Position)
+				or (LocalChar and LocalChar.PrimaryPart and LocalChar.PrimaryPart.Position)
+			if origin then
+				results[3] = BuildShotPayload(origin, part.Position, part)
+			end
+			return unpack(results)
+		end)
+	end
+
+	hookMethod(modules.Gun, "StartShooting", "StartShooting")
+	hookMethod(modules.Melee, "StartShooting", "StartShooting")
+	hookMethod(modules.Knife, "StartAiming", "StartAiming")
+end)
+
+states.rage_state.rage_bot.sync_void_state.Parent = nil
+
+local SetRageBotEnabled, SetVoidSpamEnabled
+do
+	local void_phase = false
+	local last_switch = 0
+	local rage_active = false
+	local last_action_time = 0
+	local shoot_ready_at = 0
+	local shoot_pending = false
+
+	local hud_frame = Instance.new("Frame")
+	hud_frame.AnchorPoint = Vector2.new(0.5, 0)
+	hud_frame.BackgroundTransparency = 1
+	hud_frame.Size = UDim2.fromOffset(250, 40)
+	hud_frame.Visible = false
+	hud_frame.Parent = states.screen_gui
+
+	local hud_layout = Instance.new("UIListLayout")
+	hud_layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	hud_layout.Padding = UDim.new(0, 2)
+	hud_layout.Parent = hud_frame
+
+	local function makeHudLabel(order)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, 0, 0, 14)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Arial
+		lbl.TextSize = 14
+		lbl.TextColor3 = Color3.new(1, 1, 1)
+		lbl.TextStrokeTransparency = 0
+		lbl.LayoutOrder = order
+		lbl.Parent = hud_frame
+		return lbl
+	end
+
+	local hud_status = makeHudLabel(1)
+	local hud_target = makeHudLabel(2)
+
+	local function ResetVoidState()
+		void_phase = false
+		last_switch = 0
+	end
+
+	local function GetShootCooldown()
+		local ok, fighter = pcall(modules.FighterController.GetFighter, modules.FighterController, LocalPlayer)
+		local info = ok and fighter and fighter.EquippedItem and fighter.EquippedItem.Info
+		if info and info.ShootCooldown then
+			return math.max(0.02, info.ShootCooldown)
+		end
+		return 0.05
+	end
+
+	states.rage_state.rage_bot.sync_void_state.Event:Connect(function()
+		ResetVoidState()
+		local rState = states.rage_state.rage_bot
+		if not rState.enabled then
+			ServerCFSync()
+		elseif rState.void_spam then
+			last_switch = tick()
+		end
+	end)
+
+	local function EditServerCF(force_hide)
+		local rState = states.rage_state.rage_bot
+		if not rState.enabled or states.rage_state.pluggwalk.enabled then return end
+		local root = LocalChar and LocalChar.PrimaryPart
+		local target = states.target_part
+		if not root or not root.Parent or not target then return end
+
+		local target_cf = target.CFrame * CFrame.new(0, 0, 2)
+		if not rState.void_spam then
+			states.server_cf = target_cf
+			return
+		end
+
+		if force_hide then
+			void_phase = true
+		else
+			local now = tick()
+			local dur = void_phase and rState.hide or rState.attack
+			if (now - last_switch) >= dur then
+				void_phase = not void_phase
+				last_switch = now
+			end
+		end
+
+		if void_phase then
+			local far_pos = Vector3.new(math.random(-10000, 10000), -999999999, math.random(-10000, 10000))
+			states.server_cf = CFrame.new(far_pos) * (target_cf - target_cf.Position)
+		else
+			states.server_cf = target_cf
+		end
+	end
+
+	local function EquipBestWeapon()
+		local rState = states.rage_state.rage_bot
+		local ok, fighter = pcall(modules.FighterController.GetFighter, modules.FighterController, LocalPlayer)
+		if not (ok and fighter and fighter.Items) then return end
+
+		local slot
+		if rState.attack_mode == "Knife" or rState.attack_mode == "Melee" then
+			slot = 3
+		else
+			local p, s = fighter.Items[1], fighter.Items[2]
+			local function hasAmmo(it)
+				return it and ((it:Get("Ammo") or 0) > 0 or (it:Get("AmmoReserve") or 0) > 0)
+			end
+			if rState.preferred == "Secondary" then
+				slot = hasAmmo(s) and 2 or (hasAmmo(p) and 1 or nil)
+			else
+				slot = hasAmmo(p) and 1 or (hasAmmo(s) and 2 or nil)
+			end
+		end
+
+		if slot and fighter.Items[slot] and not fighter.Items[slot].IsEquipped then
+			pcall(fighter.EquipItem, fighter, slot)
+		end
+	end
+
+	local function FinishRage()
+		rage_active = false
+		last_action_time = 0
+		shoot_pending = false
+		shoot_ready_at = 0
+		pcall(modules.MechanicsController.EquippedItemInput, modules.MechanicsController, "FinishShooting")
+		ResetVoidState()
+		ServerCFSync()
+	end
+
+	RunService.RenderStepped:Connect(LPH_NO_VIRTUALIZE(function()
+		local cam = Workspace.CurrentCamera
+		local rState = states.rage_state.rage_bot
+		if cam then
+			local c = cam.ViewportSize / 2
+			hud_frame.Visible = rState.enabled and rState.rage_hud
+			hud_frame.Position = UDim2.fromOffset(c.X, c.Y + 25)
+		end
+
+		if states.is_reloading then hud_status.Text = "rage bot: reloading"
+		elseif void_phase then hud_status.Text = "rage bot: void"
+		elseif shoot_pending then hud_status.Text = "rage bot: shoot"
+		else hud_status.Text = "rage bot: idle" end
+		hud_target.Text = states.target and ("target: " .. states.target.Name) or "target: none"
+
+		pcall(setthreadidentity, 2)
+		local root = LocalChar and LocalChar.PrimaryPart
+		if not rState.enabled or states.rage_state.pluggwalk.enabled or not root then
+			if rage_active then FinishRage() end
+			pcall(setthreadidentity, 8)
+			return
+		end
+
+		local can_attack = states.target_part and not states.is_reloading
+		if not can_attack then
+			shoot_pending = false
+			shoot_ready_at = 0
+			pcall(modules.MechanicsController.EquippedItemInput, modules.MechanicsController, "FinishShooting")
+			if rState.void_spam then
+				ServerCFDesync()
+				EditServerCF(true)
+			else
+				ServerCFSync()
+			end
+			pcall(setthreadidentity, 8)
+			return
+		end
+
+		ServerCFDesync()
+		EquipBestWeapon()
+		EditServerCF()
+		rage_active = true
+
+		local now = os.clock()
+		if not void_phase then
+			if not shoot_pending then
+				if (now - last_action_time) >= GetShootCooldown() then
+					local ping = 0
+					pcall(function() ping = LocalPlayer:GetNetworkPing() end)
+					shoot_ready_at = now + math.max(0.03, ping)
+					shoot_pending = true
+				end
+			elseif now >= shoot_ready_at then
+				last_action_time = now
+				shoot_pending = false
+				local action = (rState.attack_mode == "Knife") and "StartAiming" or "StartShooting"
+				for _ = 1, rState.shoot_attempts do
+					pcall(modules.MechanicsController.EquippedItemInput, modules.MechanicsController, action)
+				end
+			end
+		end
+		pcall(setthreadidentity, 8)
+	end))
+
+	local prevHealth = {}
+	local origHurt = modules.ClientEntity._HurtEffect
+	local origRepl = modules.ClientEntity.ReplicateFromServer
+	if type(origHurt) == "function" then
+		modules.ClientEntity._HurtEffect = function(self, ...)
+			local hum = self and self.Model and self.Model:FindFirstChildOfClass("Humanoid")
+			if hum then
+				local prev = prevHealth[self]
+				if prev == nil then
+					prevHealth[self] = hum.Health
+				else
+					task.defer(function()
+						if not hum.Parent then return end
+						local hp = hum.Health
+						local dmg = prev - hp
+						prevHealth[self] = hp
+						local rState = states.rage_state.rage_bot
+						if dmg > 0 and rState.enabled and rState.hit_notifications and states.target and states.target.Name == self.Model.Name then
+							ui_objects.Window:Notify({
+								Title = "Hit Notification",
+								Content = ("Hit %s for %.1f"):format(self.Model.Name, dmg),
+								Duration = 5,
+							})
+						end
+					end)
+				end
+			end
+			return origHurt(self, ...)
+		end
+	end
+	if type(origRepl) == "function" then
+		modules.ClientEntity.ReplicateFromServer = function(self, enum, ...)
+			if enum == "Died" then prevHealth[self] = nil end
+			return origRepl(self, enum, ...)
+		end
+	end
+
+	SetRageBotEnabled = function(v)
+		if v == states.rage_state.rage_bot.enabled then return end
+		states.rage_state.rage_bot.enabled = v
+		states.rage_state.rage_bot.sync_void_state:Fire()
+		ui_objects.RageBotEnabled:Set(v)
+		ui_objects.RageBotKeybind:SetPressed(v)
+	end
+
+	SetVoidSpamEnabled = function(v)
+		if v == states.rage_state.rage_bot.void_spam then return end
+		states.rage_state.rage_bot.void_spam = v
+		states.rage_state.rage_bot.sync_void_state:Fire()
+	end
+end
+
+-- ===== MOBILE LINORIA-STYLE UI (350x300) =====
+do
+	local parent = (gethui and gethui()) or game:GetService("CoreGui")
+	local old = parent:FindFirstChild("ElmaHubRageUI")
+	if old then old:Destroy() end
+
+	local ACCENT = Color3.fromRGB(185, 55, 65)
+	local BG_MAIN = Color3.fromRGB(24, 24, 27)
+	local BG_SIDE = Color3.fromRGB(18, 18, 21)
+	local BG_CARD = Color3.fromRGB(32, 32, 36)
+	local BORDER = Color3.fromRGB(8, 8, 10)
+	local TEXT_MAIN = Color3.fromRGB(230, 230, 235)
+	local TEXT_MUTED = Color3.fromRGB(155, 155, 165)
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "ElmaHubRageUI"
+	sg.ResetOnSpawn = false
+	sg.IgnoreGuiInset = true
+	sg.DisplayOrder = 999999
+	sg.Parent = parent
+
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Size = UDim2.fromOffset(78, 30)
+	toggleBtn.Position = UDim2.fromOffset(14, 14)
+	toggleBtn.BackgroundColor3 = BG_MAIN
+	toggleBtn.BorderColor3 = BORDER
+	toggleBtn.BorderSizePixel = 2
+	toggleBtn.TextColor3 = TEXT_MAIN
+	toggleBtn.Font = Enum.Font.Code
+	toggleBtn.TextSize = 11
+	toggleBtn.Text = "ELMA UI"
+	toggleBtn.Active = true
+	toggleBtn.Parent = sg
+
+	local main = Instance.new("Frame")
+	main.Size = UDim2.fromOffset(350, 300)
+	main.Position = UDim2.fromOffset(100, 40)
+	main.BackgroundColor3 = BG_MAIN
+	main.BorderColor3 = BORDER
+	main.BorderSizePixel = 2
+	main.Active = true
+	main.Parent = sg
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 24)
+	topBar.BackgroundColor3 = BG_SIDE
+	topBar.BorderColor3 = BORDER
+	topBar.BorderSizePixel = 1
+	topBar.Parent = main
+
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.new(1, 0, 0, 2)
+	accentBar.Position = UDim2.new(0, 0, 1, -2)
+	accentBar.BackgroundColor3 = ACCENT
+	accentBar.BorderSizePixel = 0
+	accentBar.Parent = topBar
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -10, 1, -2)
+	title.Position = UDim2.fromOffset(8, 0)
+	title.BackgroundTransparency = 1
+	title.Text = "ELMA HUB // RAGE & TARGET"
+	title.TextColor3 = TEXT_MAIN
+	title.Font = Enum.Font.Code
+	title.TextSize = 11
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = topBar
+
+	local function makeDraggable(handle, target)
+		local dragging, dragStart, startPos
+		handle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging, dragStart, startPos = true, input.Position, target.Position
+			end
+		end)
+		handle.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
+				local d = input.Position - dragStart
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+	end
+	makeDraggable(topBar, main)
+	makeDraggable(toggleBtn, toggleBtn)
+
+	toggleBtn.MouseButton1Click:Connect(function()
+		main.Visible = not main.Visible
+	end)
+
+	local side = Instance.new("Frame")
+	side.Size = UDim2.new(0, 86, 1, -24)
+	side.Position = UDim2.fromOffset(0, 24)
+	side.BackgroundColor3 = BG_SIDE
+	side.BorderColor3 = BORDER
+	side.BorderSizePixel = 1
+	side.Parent = main
+
+	local content = Instance.new("ScrollingFrame")
+	content.Size = UDim2.new(1, -90, 1, -28)
+	content.Position = UDim2.fromOffset(88, 26)
+	content.BackgroundColor3 = BG_MAIN
+	content.BorderColor3 = BORDER
+	content.BorderSizePixel = 1
+	content.ScrollBarThickness = 3
+	content.CanvasSize = UDim2.new(0, 0, 0, 0)
+	content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	content.Parent = main
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingLeft = UDim.new(0, 6)
+	pad.PaddingRight = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.Parent = content
+
+	local pages, buttons = {}, {}
+	local function addTab(name, idx)
+		local page = Instance.new("Frame")
+		page.Size = UDim2.new(1, 0, 0, 0)
+		page.AutomaticSize = Enum.AutomaticSize.Y
+		page.BackgroundTransparency = 1
+		page.Visible = false
+		page.Parent = content
+
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 5)
+		layout.Parent = page
+
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 30)
+		btn.Position = UDim2.fromOffset(0, idx * 32)
+		btn.BackgroundColor3 = BG_SIDE
+		btn.BorderColor3 = BORDER
+		btn.BorderSizePixel = 1
+		btn.TextColor3 = TEXT_MUTED
+		btn.Font = Enum.Font.Code
+		btn.TextSize = 11
+		btn.Text = name
+		btn.Parent = side
+
+		pages[name], buttons[name] = page, btn
+		btn.MouseButton1Click:Connect(function()
+			for k, p in pairs(pages) do
+				p.Visible = (k == name)
+				buttons[k].BackgroundColor3 = (k == name) and BG_CARD or BG_SIDE
+				buttons[k].TextColor3 = (k == name) and TEXT_MAIN or TEXT_MUTED
+			end
+		end)
+		return page
+	end
+
+	local ragePage = addTab("Rage", 0)
+	local targetPage = addTab("Target", 1)
+	local fovPage = addTab("FOV", 2)
+
+	local function addToggle(page, label, getter, setter)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 26)
+		btn.BackgroundColor3 = BG_CARD
+		btn.BorderColor3 = BORDER
+		btn.BorderSizePixel = 1
+		btn.TextColor3 = TEXT_MAIN
+		btn.Font = Enum.Font.Code
+		btn.TextSize = 10
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.Parent = page
+
+		local function sync()
+			local on = getter()
+			btn.Text = string.format("  %s : %s", label, on and "ON" or "OFF")
+			btn.BackgroundColor3 = on and Color3.fromRGB(68, 28, 34) or BG_CARD
+		end
+		sync()
+		btn.MouseButton1Click:Connect(function()
+			setter(not getter())
+			sync()
+		end)
+	end
+
+	local function addSlider(page, label, minV, maxV, step, getter, setter)
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, 0, 0, 38)
+		card.BackgroundColor3 = BG_CARD
+		card.BorderColor3 = BORDER
+		card.BorderSizePixel = 1
+		card.Parent = page
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -10, 0, 16)
+		lbl.Position = UDim2.fromOffset(5, 2)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = TEXT_MAIN
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 10
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = card
+
+		local bar = Instance.new("TextButton")
+		bar.Size = UDim2.new(1, -12, 0, 11)
+		bar.Position = UDim2.fromOffset(6, 22)
+		bar.BackgroundColor3 = BG_SIDE
+		bar.BorderColor3 = BORDER
+		bar.BorderSizePixel = 1
+		bar.Text = ""
+		bar.Parent = card
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		fill.BackgroundColor3 = ACCENT
+		fill.BorderSizePixel = 0
+		fill.Parent = bar
+
+		local function refresh()
+			local v = getter()
+			fill.Size = UDim2.new(math.clamp((v - minV) / (maxV - minV), 0, 1), 0, 1, 0)
+			lbl.Text = string.format("%s: %.2f", label, v)
+		end
+		refresh()
+
+		local dragging = false
+		local function updateFromX(x)
+			local alpha = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
+			local snapped = math.clamp(math.floor((minV + alpha * (maxV - minV)) / step + 0.5) * step, minV, maxV)
+			setter(snapped)
+			refresh()
+		end
+		bar.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				updateFromX(input.Position.X)
+			end
+		end)
+		bar.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				updateFromX(input.Position.X)
+			end
+		end)
+	end
+
+	local function addCycle(page, label, opts, getter, setter)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 26)
+		btn.BackgroundColor3 = BG_CARD
+		btn.BorderColor3 = BORDER
+		btn.BorderSizePixel = 1
+		btn.TextColor3 = TEXT_MAIN
+		btn.Font = Enum.Font.Code
+		btn.TextSize = 10
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.Parent = page
+
+		local function refresh() btn.Text = string.format("  %s: %s", label, tostring(getter())) end
+		refresh()
+		btn.MouseButton1Click:Connect(function()
+			local cur = getter()
+			local idx = 1
+			for i, v in ipairs(opts) do if v == cur then idx = i break end end
+			setter(opts[(idx % #opts) + 1])
+			refresh()
+		end)
+	end
+
+	local r = states.rage_state.rage_bot
+	addToggle(ragePage, "Rage Bot", function() return r.enabled end, SetRageBotEnabled)
+	addToggle(ragePage, "Void Spam", function() return r.void_spam end, SetVoidSpamEnabled)
+	addSlider(ragePage, "Hide", 0.01, 1, 0.01, function() return r.hide end, function(v) r.hide = v end)
+	addSlider(ragePage, "Attack", 0.01, 1, 0.01, function() return r.attack end, function(v) r.attack = v end)
+	addSlider(ragePage, "Attempts", 1, 2, 1, function() return r.shoot_attempts end, function(v) r.shoot_attempts = v end)
+	addCycle(ragePage, "Mode", { "Gun", "Knife", "Melee" }, function() return r.attack_mode end, function(v) r.attack_mode = v end)
+	addCycle(ragePage, "Preferred", { "Primary", "Secondary" }, function() return r.preferred end, function(v) r.preferred = v end)
+	addToggle(ragePage, "Hit Notify", function() return r.hit_notifications end, function(v) r.hit_notifications = v end)
+	addToggle(ragePage, "Rage HUD", function() return r.rage_hud end, function(v) r.rage_hud = v end)
+
+	local t = states.targeting_state
+	addCycle(targetPage, "Group", kConstants.kTargetList, function() return t.target_group end, function(v) t.target_group = v end)
+	addCycle(targetPage, "Target", kConstants.kBodyParts, function() return t.target end, function(v) t.target = v end)
+	addToggle(targetPage, "Wallcheck", function() return t.wallcheck end, function(v) t.wallcheck = v end)
+	addSlider(targetPage, "MaxDist", 50, 1000, 10, function() return t.max_distance end, function(v) t.max_distance = v end)
+	addSlider(targetPage, "Weight", 0, 1, 0.1, function() return t.weight_ratio end, function(v) t.weight_ratio = v end)
+	addSlider(targetPage, "React(ms)", 0, 300, 5, function() return t.reaction_time end, function(v) t.reaction_time = v end)
+	addSlider(targetPage, "Forget(s)", 0, 10, 0.1, function() return t.forget_time end, function(v) t.forget_time = v end)
+
+	addToggle(fovPage, "Show FOV", function() return t.show_fov end, function(v) t.show_fov = v end)
+	addToggle(fovPage, "FOV Fill", function() return t.fov_fill end, function(v) t.fov_fill = v end)
+	addSlider(fovPage, "Radius", 0, 500, 5, function() return t.radius end, function(v) t.radius = v end)
+	addSlider(fovPage, "Lerp", 0.1, 1, 0.05, function() return t.fov_lerp end, function(v) t.fov_lerp = v end)
+	addSlider(fovPage, "RotSpeed", 0, 5, 0.1, function() return t.fov_rotation_speed end, function(v) t.fov_rotation_speed = v end)
+	addSlider(fovPage, "Transp", 0, 1, 0.05, function() return t.fov_transparency end, function(v) t.fov_transparency = v end)
+
+	pages["Rage"].Visible = true
+	buttons["Rage"].BackgroundColor3 = BG_CARD
+	buttons["Rage"].TextColor3 = TEXT_MAIN
+end
